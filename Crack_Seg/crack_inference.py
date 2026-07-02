@@ -422,10 +422,30 @@ def image_to_byte_array(image_path):
 # 错检抑制（可按 Jetson 现场调参）
 # ══════════════════════════════════════════════════
 FILTER_ENABLED = True
-MIN_CONF = 0.65              # 二次置信度门槛（>= conf_thres）
-MIN_ASPECT_RATIO = 2.0       # 框长边/短边，过滤过方目标
-MAX_MASK_FILL_RATIO = 0.55   # mask 像素/框面积，过滤过"实"的目标（如线缆）
+# 放宽几何门槛：抑制电源线的责任交给下面更精准的「黑色圆形电源线判别器」，
+# 这样既能滤掉电源线，又不会误杀细小/网状真裂缝（提高召回）。
+MIN_CONF = 0.45              # 二次置信度门槛（原 0.65，过高会误杀真裂缝）
+MIN_ASPECT_RATIO = 1.3       # 框长边/短边（原 2.0，过高会丢网状/龟裂裂缝）
+MAX_MASK_FILL_RATIO = 0.65   # mask 像素/框面积，过滤过"实"的目标
 ALARM_FRAMES = 3             # 连续 N 帧才 UDP 发「有」
+
+# ── 可视化颜色（RGB，按 R,G,B 填写；OpenCV 画框用 BGR，自动转换）──
+CRACK_COLOR_RGB = (255, 56, 56)       # 检测框 / mask 叠加色（默认红）
+LABEL_TEXT_RGB = (255, 255, 255)      # 标签文字颜色（白）
+
+
+def rgb_to_bgr(rgb):
+    """RGB (R,G,B) -> OpenCV BGR (B,G,R)。"""
+    return (int(rgb[2]), int(rgb[1]), int(rgb[0]))
+
+
+# ── 黑色圆形电源线判别器（针对普通黑色圆截面电源线）────────────
+# 电源线的稳定「指纹」：颜色极暗且均匀 + 沿走向粗细均匀。
+# 真裂缝几乎不可能同时满足，所以用「够黑 +（颜色均匀 或 宽度均匀）」判定为电源线并剔除。
+CABLE_FILTER_ENABLED = True
+CABLE_MAX_MEAN_V = 70        # mask 内平均亮度(V,0~255)低于此值视为「够黑」
+CABLE_MAX_COLOR_STD = 28     # mask 内颜色标准差低于此值视为「颜色均匀」
+CABLE_MAX_WIDTH_CV = 0.35    # 沿主轴宽度变异系数低于此值视为「粗细均匀」
 
 
 def _mask_fill_ratio(mask, box_xyxy, model_input_shape, im0_shape):
@@ -455,13 +475,94 @@ def _mask_fill_ratio(mask, box_xyxy, model_input_shape, im0_shape):
     return float(roi.sum()) / box_area
 
 
-def filter_detections(det, masks, model_input_shape, im0_shape, debug=False):
-    """按置信度、长宽比、mask 填充率过滤假阳性。"""
+def _mask_to_im0(mask, model_input_shape, im0_shape):
+    """把模型输入空间(letterbox)下的 mask 还原成原图尺寸的 uint8 0/1 掩码。"""
+    _, mh, mw = model_input_shape
+    oh, ow = im0_shape[:2]
+    gain = min(mh / oh, mw / ow)
+    pad_w = (mw - ow * gain) / 2
+    pad_h = (mh - oh * gain) / 2
+    top = int(round(pad_h - 0.1))
+    left = int(round(pad_w - 0.1))
+    bottom = int(round(mh - pad_h + 0.1))
+    right = int(round(mw - pad_w + 0.1))
+    m = mask.detach().to(torch.uint8).cpu().numpy()
+    m_crop = m[top:bottom, left:right]
+    if m_crop.size == 0:
+        return None
+    return cv2.resize(m_crop, (ow, oh), interpolation=cv2.INTER_NEAREST)
+
+
+def _width_cv_along_axis(mask_bin):
+    """估算 mask 沿主轴的宽度变异系数(标准差/均值)：电源线粗细均匀 -> 值小。"""
+    ys, xs = np.where(mask_bin > 0)
+    if xs.size < 10:
+        return 0.0
+    # 用框的长边方向作为主轴：横向更宽则按列统计每列像素数，否则按行
+    if (xs.max() - xs.min()) >= (ys.max() - ys.min()):
+        counts = mask_bin.sum(axis=0)  # 每列的厚度
+    else:
+        counts = mask_bin.sum(axis=1)  # 每行的厚度
+    counts = counts[counts > 0]
+    if counts.size < 5:
+        return 0.0
+    mean = float(counts.mean())
+    if mean <= 0:
+        return 0.0
+    return float(counts.std()) / mean
+
+
+def is_black_cable(mask, box_xyxy, model_input_shape, im0_bgr):
+    """判别目标是否为黑色圆形电源线。
+
+    判据：mask 区域「够黑」(平均亮度低) 且 (「颜色均匀」或「粗细均匀」)。
+    真裂缝内部是阴影+不规则路面纹理，几乎不可能同时满足，故不会误杀。
+    """
+    if not CABLE_FILTER_ENABLED or im0_bgr is None:
+        return False
+    mask_bin = _mask_to_im0(mask, model_input_shape, im0_bgr.shape)
+    if mask_bin is None:
+        return False
+    # 仅在检测框范围内统计，减少背景干扰
+    x1, y1, x2, y2 = (int(v) for v in box_xyxy)
+    oh, ow = im0_bgr.shape[:2]
+    x1, y1 = max(x1, 0), max(y1, 0)
+    x2, y2 = min(x2, ow), min(y2, oh)
+    if x2 <= x1 or y2 <= y1:
+        return False
+    sub_mask = mask_bin[y1:y2, x1:x2].astype(bool)
+    if not sub_mask.any():
+        return False
+    roi = im0_bgr[y1:y2, x1:x2]
+    pixels_bgr = roi[sub_mask]
+    if pixels_bgr.shape[0] < 10:
+        return False
+
+    # 1) 够黑：HSV 的 V 通道平均亮度
+    hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
+    mean_v = float(hsv[..., 2][sub_mask].mean())
+    is_dark = mean_v < CABLE_MAX_MEAN_V
+
+    # 2) 颜色均匀：BGR 三通道标准差的均值
+    color_std = float(pixels_bgr.std(axis=0).mean())
+    is_uniform_color = color_std < CABLE_MAX_COLOR_STD
+
+    # 3) 粗细均匀：沿主轴宽度变异系数
+    width_cv = _width_cv_along_axis(sub_mask.astype(np.uint8))
+    is_uniform_width = width_cv < CABLE_MAX_WIDTH_CV
+
+    # 够黑 且 (颜色均匀 或 粗细均匀) -> 判为电源线
+    return is_dark and (is_uniform_color or is_uniform_width)
+
+
+def filter_detections(det, masks, model_input_shape, im0_shape, im0_bgr=None, debug=False):
+    """按置信度、长宽比、mask 填充率过滤假阳性，并剔除黑色圆形电源线。"""
     if not FILTER_ENABLED or len(det) == 0:
         return det, masks
 
     keep = []
     n_before = len(det)
+    n_cable = 0
     for idx in range(len(det)):
         x1, y1, x2, y2, conf, cls = det[idx, :6].tolist()
         w = max(float(x2 - x1), 1.0)
@@ -473,7 +574,14 @@ def filter_detections(det, masks, model_input_shape, im0_shape, debug=False):
             continue
         if _mask_fill_ratio(masks[idx], (x1, y1, x2, y2), model_input_shape, im0_shape) > MAX_MASK_FILL_RATIO:
             continue
+        # 黑色圆形电源线判别：命中则剔除
+        if is_black_cable(masks[idx], (x1, y1, x2, y2), model_input_shape, im0_bgr):
+            n_cable += 1
+            continue
         keep.append(idx)
+
+    if debug and n_cable:
+        print(f'[调试] 电源线判别剔除数={n_cable}')
 
     if debug and n_before != len(keep):
         print(f'[调试] 过滤前={n_before}, 过滤后={len(keep)}')
@@ -543,6 +651,10 @@ def check_input_path(input_path, onnx_model, conf_thres, iou_thres, save_path, m
         print("提示: 可以通过调用 set_led_enabled(True) 启用LED")
         print("提示: 可以通过调用 set_voice_enabled(True) 启用语音播报")
         print("LED显示规则: 红色=检测到裂缝, 关灯=未检到")
+        if show_preview:
+            print("提示: 按空格键或 q 键退出预览窗口")
+        else:
+            print("提示: 按 Ctrl+C 退出（无本地预览窗口）")
 
         # 模型预热：先跑一帧，让 ONNX 完成首次初始化
         ret, frame = cap.read()
@@ -608,10 +720,9 @@ def check_input_path(input_path, onnx_model, conf_thres, iou_thres, save_path, m
 
                 if show_preview:
                     cv2.imshow('Crack Segmentation', result_img)
-
-                kk = cv2.waitKey(1) & 0xFF  # 更新帧率等统计信息
-                if kk in (ord(' '), ord('q')):   # 空格或 q 退出
-                    break
+                    kk = cv2.waitKey(1) & 0xFF
+                    if kk in (ord(' '), ord('q')):
+                        break
         except KeyboardInterrupt:
             print("\n检测到Ctrl+C，正在退出...")
         finally:
@@ -1089,7 +1200,8 @@ def box_label(im, box, save_path, label='', color=(128, 128, 128), txt_color=(25
 
 # 后处理：NMS + 掩码生成 + 坐标缩放 + 绘制 + UDP 上报
 def process_box_output(pred, proto, im, conf_thres, iou_thres, image, save_path, names, device, retina_masks=False, debug=False):
-    colors = Colors()  # Colors 很轻，保留每次新建即可
+    box_color_bgr = rgb_to_bgr(CRACK_COLOR_RGB)
+    text_color_bgr = rgb_to_bgr(LABEL_TEXT_RGB)
 
     if debug:
         pshape = tuple(pred.shape) if hasattr(pred, 'shape') else pred
@@ -1114,7 +1226,7 @@ def process_box_output(pred, proto, im, conf_thres, iou_thres, image, save_path,
             det[:, :4] = scale_boxes(im.shape[2:], det[:, :4], im0.shape).round()
 
             det, masks = filter_detections(
-                det, masks, im.shape[1:], im0.shape, debug=debug,
+                det, masks, im.shape[1:], im0.shape, im0_bgr=im0, debug=debug,
             )
 
             if debug and n_before_filter != len(det):
@@ -1123,10 +1235,9 @@ def process_box_output(pred, proto, im, conf_thres, iou_thres, image, save_path,
             if len(det):
                 # 一次性把 det 下载到 CPU，消除下面两处循环里的 GPU->CPU 同步
                 det_cpu = det[:, :6].detach().cpu().numpy()
-                cls_ids = det_cpu[:, 5].astype(int)
-                colors_bgr = [colors(int(c), True) for c in cls_ids]
 
                 # 分割掩码叠加：走 CPU 路径（更稳更快，无 numpy/tensor 类型坑）
+                colors_bgr = [box_color_bgr] * len(det_cpu)
                 masks_plot_cpu(im0, masks, colors_bgr, model_input_shape=im.shape[1:])
 
                 # 绘制框和标签（反向遍历，保持与原逻辑一致）
@@ -1135,7 +1246,10 @@ def process_box_output(pred, proto, im, conf_thres, iou_thres, image, save_path,
                     c = int(cls)
                     cls_name = names[c] if names else 'crack'
                     label = f'{cls_name} {conf:.2f}'
-                    box_label(im0, (x1, y1, x2, y2), save_path, label, color=colors(c, True))
+                    box_label(
+                        im0, (x1, y1, x2, y2), save_path, label,
+                        color=box_color_bgr, txt_color=text_color_bgr,
+                    )
                 max_conf = float(det_cpu[:, 4].max())
                 return im0, len(det_cpu), max_conf
 
@@ -1183,7 +1297,7 @@ if __name__ == '__main__':
     iou_thres = 0.45    # iou阈值
     save_path = os.path.join(HERE, 'test_result')  # 结果图片保存目录
     model_device = 'cuda:0'
-    show_preview = True   # 本地调试时显示窗口；无显示器可改为 False
+    show_preview = False  # Jetson 无界面；本地调试可改 True
     debug = False         # 设为 True 可打印 pred shape / NMS det 数量
 
     try:
